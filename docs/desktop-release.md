@@ -73,7 +73,12 @@ Signing flow on macOS (`scripts/pack_desktop_macos.sh`):
 - `scripts/ci_import_apple_cert.sh` imports the p12 into a throwaway keychain on the runner.
 - The Go sidecar is signed **before** `tauri build`, because Tauri copies it into
   `Contents/MacOS/`; touching a binary inside a signed bundle afterwards invalidates the
-  signature (the "app is damaged" failure mode).
+  signature (the "app is damaged" failure mode). Ad-hoc (no-cert) builds sign the sidecar
+  ad-hoc too.
+- The desktop shell copies the sidecar into `~/.danmo-novel/bin` before running it. Because
+  `fs::copy` keeps macOS extended attributes, that copy used to inherit `com.apple.quarantine`
+  from a downloaded `.app` and macOS then blocked the helper as untrusted. The shell now
+  strips the quarantine flag from its runtime copy on every launch.
 - After the build the signature is verified (`codesign --verify --deep --strict`) and the
   job fails if it is not a Developer ID signature.
 - Our custom DMG (with the Chinese install notes) is built after Tauri's own, so it is

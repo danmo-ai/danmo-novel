@@ -88,6 +88,31 @@ fn find_sidecar_binary() -> Result<PathBuf, String> {
     Err(format!("sidecar binary not found in {}", exe_dir.display()))
 }
 
+/// Drop the `com.apple.quarantine` marker from a binary we are about to execute.
+///
+/// macOS applies this xattr to everything extracted from a downloaded DMG/zip, and
+/// `fs::copy` preserves extended attributes — so copying the sidecar out of a
+/// quarantined `.app` produces a quarantined helper. Launching that copy makes
+/// macOS treat the backend as an untrusted downloaded program and block it with
+/// the "cannot verify / not safe" alert, even though the user already opened the
+/// parent app. The bytes still come from the signed bundle; only the download
+/// marker on our own runtime copy is removed.
+#[cfg(target_os = "macos")]
+fn strip_quarantine(path: &Path) {
+    let status = Command::new("/usr/bin/xattr")
+        .args(["-d", "com.apple.quarantine"])
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if matches!(status, Ok(s) if s.success()) {
+        eprintln!("[sidecar] stripped quarantine flag: {}", path.display());
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn strip_quarantine(_path: &Path) {}
+
 /// Copy sidecar out of the .app bundle into ~/.danmo-novel/bin.
 /// macOS App Translocation / Gatekeeper often kills helpers launched from a
 /// quarantined or translocated bundle path; running from the home data dir is stable.
@@ -120,6 +145,9 @@ fn prepare_runtime_binary(bundled: &Path, home: &Path) -> Result<PathBuf, String
         let _ = fs::write(&stamp_path, &wanted_stamp);
         eprintln!("[sidecar] refreshed runtime binary ({wanted_stamp})");
     }
+    // Do this on every launch: a copy made by an older build may still carry the
+    // flag even when the stamp says it is up to date.
+    strip_quarantine(&runtime_bin);
     Ok(runtime_bin)
 }
 

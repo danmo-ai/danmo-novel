@@ -72,6 +72,13 @@ if [[ "$SIGNED" == 1 ]]; then
   [[ -f "$SIDECAR_BIN" ]] || { echo "sidecar not found: $SIDECAR_BIN" >&2; exit 1; }
   codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$SIDECAR_BIN"
   echo "==> Signed sidecar: $SIDECAR_NAME"
+elif [[ -f "$SIDECAR_BIN" ]]; then
+  # 无证书时也先 ad-hoc 签一次：Tauri 打包后主程序还会 --deep 重签整包，但
+  # 单独签过能保证 sidecar 即使被单独拷出 .app 也带有有效签名（macOS 不会
+  # 因为「未签名」而拦截它）。
+  codesign --force --sign - "$SIDECAR_BIN" 2>/dev/null \
+    && echo "==> Ad-hoc signed sidecar: $SIDECAR_NAME" \
+    || echo "WARNING: ad-hoc sidecar signing failed"
 fi
 
 echo "==> Tauri build ($APP_NAME) -> $CARGO_TARGET_DIR"
