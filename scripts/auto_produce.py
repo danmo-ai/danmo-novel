@@ -960,12 +960,12 @@ class Driver:
                 except ApiError:
                     pass
                 cand = None
-                # 合同冲突（身份/状态迁移）是数据层问题，重试模型不会改变结果：
-                # 先尝试自动修卷纲数据，修不了才问人。
+                # 合同冲突（身份/状态迁移/总纲继承）是数据层问题，重试模型不会
+                # 改变结果：先按确定性规则修卷纲/种子，修完再生成；修不了才问人。
                 if self.is_contract_conflict(msg):
-                    fix = self.repair_seed_identity(unit_id, msg)
+                    fix = self.repair_contract(unit_id, msg)
                     if fix:
-                        self.note(f"  已自动修复卷纲数据：{fix}")
+                        self.note(f"  已自动修复合同数据：{fix}")
                         extra = self.repair_instruction(instruction, msg)
                         continue
                     raise AuthorBlocked(
@@ -983,11 +983,158 @@ class Driver:
 
     @staticmethod
     def is_contract_conflict(msg: str) -> bool:
-        """是否是「卷纲合同与身份时间线互斥」类错误（而非模型措辞问题）。"""
-        for needle in ("与本单元生效段", "缺少父级迁移", "的身份", "状态迁移"):
+        """是否是「卷纲合同与身份时间线/总纲互斥」类错误（而非模型措辞问题）。"""
+        for needle in (
+            "与本单元生效段", "不对应本单元生效段", "既不指向上一段",
+            "缺少父级迁移", "的身份", "状态迁移", "必须继承总纲",
+            "无需重复切换", "找不到生效身份段",
+        ):
             if needle in msg:
                 return True
         return False
+
+    def repair_contract(self, unit_id: str, err_msg: str) -> str:
+        """写作过程中校验失败时的确定性自动修复。返回修了什么（空串=修不了）。
+
+        只做「故事一致性前提下能唯一定位」的修补：总纲继承字段以总纲为准；
+        身份种子按时间线挪正或改成 @单元 引用。不发明新情节、不补未登记人物。
+        """
+        notes: list[str] = []
+        if "必须继承总纲" in err_msg:
+            fix = self.repair_volume_inheritance(unit_id)
+            if fix:
+                notes.append(fix)
+        fix = self.repair_seed_identity(unit_id, err_msg)
+        if fix:
+            notes.append(fix)
+        elif any(n in err_msg for n in (
+            "不对应本单元生效段", "既不指向上一段", "找不到生效身份段", "与本单元生效段",
+        )):
+            fix = self.normalize_unit_role_title_refs(unit_id)
+            if fix:
+                notes.append(fix)
+        return "；".join(notes)
+
+    def repair_volume_inheritance(self, unit_id: str) -> str:
+        """卷纲根字段与总纲分卷不一致时，以总纲为准覆盖（父合同不可改写）。"""
+        vol = int(self.unit(unit_id).get("volume") or 1)
+        vol_id = f"v{vol:02d}"
+        vol_rel = f"outline/volumes/{vol_id}.md"
+        try:
+            book_raw = self.read_book_file("outline/book_outline.md")
+            vol_raw = self.read_book_file(vol_rel)
+        except ApiError:
+            return ""
+        arc = self._entity_fields(book_raw, "分卷", vol_id)
+        if not arc:
+            return ""
+        fields = (
+            "chapter_range", "entry_state", "exit_state", "central_conflict",
+            "stakes", "thread_moves", "deliverables",
+        )
+        head, sep, rest = vol_raw.partition("\n## ")
+        if not sep:
+            head, rest = vol_raw, ""
+            sep = ""
+        else:
+            rest = sep + rest
+        changed: list[str] = []
+        for f in fields:
+            want = (arc.get(f) or "").strip()
+            if not want:
+                continue
+            neu = f"- {f}: {want}"
+            m = re.search(rf"(?m)^- {re.escape(f)}: .+$", head)
+            if m:
+                if m.group(0) == neu:
+                    continue
+                head = head[:m.start()] + neu + head[m.end():]
+                changed.append(f)
+                continue
+            cast = re.search(r"(?m)^- cast: .+$", head)
+            if cast:
+                head = head[:cast.start()] + neu + "\n" + head[cast.start():]
+            else:
+                head = head.rstrip("\n") + "\n" + neu + "\n"
+            changed.append(f)
+        if not changed:
+            return ""
+        if getattr(self, "dry", False):
+            self.note(f"  [dry-run] 将把 {vol_rel} 继承字段对齐总纲：{', '.join(changed)}")
+            return f"{vol_id} 对齐总纲 {', '.join(changed)}"
+        rev = self.revision()
+        self.client.call("PUT", f"/api/books/{self.args.book}/file", {
+            "path": vol_rel, "content": head + rest, "baseRevision": rev,
+        })
+        self.event("repair_volume_inheritance", unitId=unit_id, volume=vol_id, fields=changed)
+        return f"{vol_id} 对齐总纲 {', '.join(changed)}"
+
+    def normalize_unit_role_title_refs(self, unit_id: str) -> str:
+        """把本单元 state_changes 里的 role_title 文案改成 @单元 引用。
+
+        同名职务跨段会出现「文案反查命中多段」；改成引用后只跟时间线主键比，
+        不再依赖措辞，故事事实（谁在哪一单元换身份）不变。
+        """
+        segs = self.identity_segments()
+        if not segs:
+            return ""
+        volume = self.volume_path(unit_id)
+        raw = self.unit_state_changes(volume, unit_id)
+        if not raw:
+            return ""
+        items = [e.strip() for e in re.split(r"[；;]", raw) if e.strip()]
+        changed = False
+        out: list[str] = []
+        for entry in items:
+            m = re.match(r"^([A-Za-z0-9][A-Za-z0-9_-]*)\.([a-z_]+)\s*=\s*(.+)$", entry)
+            if not m or m.group(2) != "role_title":
+                out.append(entry)
+                continue
+            stem = m.group(1)
+            cur = self.identity_at(segs, stem, unit_id)
+            if cur is None:
+                out.append(entry)
+                continue
+            prev = self.identity_before(segs, stem, unit_id)
+            if prev is None:
+                neu = f"{stem}.role_title=@{unit_id}"
+            else:
+                neu = f"{stem}.role_title=@{prev['from_unit']}->@{unit_id}"
+            if neu != entry:
+                changed = True
+            out.append(neu)
+        if not changed:
+            return ""
+        new_value = "；".join(out)
+        self.patch_unit_field(volume, unit_id, "state_changes", new_value)
+        self.event("normalize_role_title_refs", unitId=unit_id, after=new_value)
+        return f"{unit_id} 的 role_title 改为引用式「{new_value}」"
+
+    @staticmethod
+    def _entity_fields(raw: str, kind: str, entity_id: str) -> dict[str, str]:
+        """从结构化 Markdown 取某个实体的 `- field: value` 字典。"""
+        current = None
+        fields: dict[str, str] = {}
+        hit = False
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("## "):
+                if hit:
+                    break
+                title = stripped[3:].strip()
+                name = title
+                for prefix in (kind + " · ", kind + ":", kind + "："):
+                    if title.startswith(prefix):
+                        name = title[len(prefix):].strip()
+                        break
+                current = name
+                hit = current == entity_id
+                continue
+            if not hit or not stripped.startswith("- ") or ":" not in stripped:
+                continue
+            key, _, val = stripped[2:].partition(":")
+            fields[key.strip()] = val.strip()
+        return fields
 
     @staticmethod
     def repair_instruction(base: str, error: str) -> str:
