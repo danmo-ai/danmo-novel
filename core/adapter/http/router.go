@@ -2,10 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -910,6 +912,55 @@ func registerBooks(api *gin.RouterGroup, app *App) {
 		}
 		c.JSON(200, gin.H{"ok": true, "segments": segments})
 	})
+	// 全书导出 Word：只装订已落盘的正文，按一级标题拆分章节，不带卷名。
+	// 二进制响应而不是 JSON：Word 文件由浏览器或桌面宿主直接落盘。
+	//
+	// 默认每 200 章一册；超过一册时打包成 zip，压缩包里是若干 .docx。单册仍然
+	// 直接返回 .docx，常见的小书不必让作者多解一次压。
+	api.GET("/books/:id/export/docx", func(c *gin.Context) {
+		root, readOnly, err := app.Store.GetBookRoot(c.Request.Context(), c.Param("id"))
+		if err != nil {
+			c.JSON(404, gin.H{"error": err.Error()})
+			return
+		}
+		snap, err := books.LoadBook(root, readOnly)
+		if err != nil {
+			c.JSON(500, gin.H{"error": err.Error()})
+			return
+		}
+		perFile := books.DefaultChaptersPerFile
+		if raw := c.Query("perFile"); raw != "" {
+			if n, convErr := strconv.Atoi(raw); convErr == nil {
+				perFile = clampInt(n, 1, 10000)
+			}
+		}
+		files, err := books.BuildBookDOCXFiles(snap, perFile)
+		if err != nil {
+			var unreadable *books.UnreadableProseError
+			if errors.Is(err, books.ErrNoExportableProse) || errors.As(err, &unreadable) {
+				c.JSON(422, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(500, gin.H{"error": err.Error()})
+			return
+		}
+		if len(files) == 1 {
+			c.Header("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+			c.Header("Content-Disposition", contentDisposition(files[0].Name))
+			c.Data(200, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", files[0].Data)
+			return
+		}
+		archive, err := books.ZipDOCXFiles(files)
+		if err != nil {
+			c.JSON(500, gin.H{"error": err.Error()})
+			return
+		}
+		name := fmt.Sprintf("%s（共%d册）.zip", books.ExportFileStem(snap.Summary.Title), len(files))
+		c.Header("Content-Type", "application/zip")
+		c.Header("Content-Disposition", contentDisposition(name))
+		c.Header("X-Export-Files", strconv.Itoa(len(files)))
+		c.Data(200, "application/zip", archive)
+	})
 	api.GET("/books/:id/file", func(c *gin.Context) {
 		rel := c.Query("path")
 		if rel == "" || strings.Contains(rel, "..") {
@@ -1204,6 +1255,26 @@ func clampInt(v, lo, hi int) int {
 		return hi
 	}
 	return v
+}
+
+// contentDisposition 生成带 UTF-8 文件名的附件响应头。
+//
+// 中文文件名不能直接写进 filename=，否则部分浏览器/宿主会乱码；标准写法是留一个
+// ASCII 回退名，真实名字放在 RFC 5987 的 filename*= 里。
+func contentDisposition(filename string) string {
+	fallback := "book"
+	switch {
+	case strings.HasSuffix(strings.ToLower(filename), ".zip"):
+		fallback = "book.zip"
+	case strings.HasSuffix(strings.ToLower(filename), ".docx"):
+		fallback = "book.docx"
+	}
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fallback, url.PathEscape(filename))
+}
+
+// exportFileName 把书名变成安全的 .docx 文件名。
+func exportFileName(title string) string {
+	return books.ExportFileStem(title) + ".docx"
 }
 
 // errorString 把可选错误渲染成 JSON 可读的字符串；nil 时返回空串。

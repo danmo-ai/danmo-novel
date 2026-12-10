@@ -26,7 +26,7 @@ const view = ref<WorkspaceView>('write')
 
 const {
   store,
-  selectedUnit, editorPath, editorContent, saving, busy, runDrawer,
+  selectedUnit, editorPath, editorContent, saving, busy, exporting, runDrawer,
   editingProse, editingOutline,
   confirmSpec, confirmTitle,
   pendingTaskCount, pendingTasksOf, isProseUnit, showSetupTab, volumeGroups, primaryInfo,
@@ -35,7 +35,7 @@ const {
   saveFile, beginChapterEdit, cancelChapterEdit, saveChapterEdit, saveOutlineField,
   reviewStructure, repairStructure, start, startIdea, startRewrite, startPlan,
   confirmRun, primaryAction, runUnitAction, accept, reviseFindings,
-  focusUnit, rejectUnitFindings, retrySplitReview, reject, enableWrite, defaultModelFor,
+  focusUnit, rejectUnitFindings, retrySplitReview, reject, enableWrite, exportDocx, defaultModelFor,
 } = useBookWorkspace({ bookId, view })
 </script>
 
@@ -46,6 +46,9 @@ const {
         <h1>{{ store.currentBook.summary.title }}</h1>
       </div>
       <div class="book-head-actions">
+        <button class="export-button" :disabled="exporting" @click="exportDocx">
+          {{ exporting ? '导出中…' : '导出 Word' }}
+        </button>
         <button v-if="store.currentBook.summary.readOnly" @click="enableWrite">启用写入</button>
       </div>
     </div>

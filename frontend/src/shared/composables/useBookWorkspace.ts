@@ -8,6 +8,7 @@
 import { computed, onMounted, onUnmounted, ref, watch, type Ref } from 'vue'
 import { useAppStore } from '@/shared/stores/app'
 import { api } from '@/shared/api/client'
+import { apiBaseUrl, isTauriRuntime } from '@/shared/utils/desktop'
 import type { Candidate, CallRecord, UnitInfo } from '@/shared/types'
 import { cacheStat } from '@/shared/utils/tokenStats'
 import { buildTaskItems } from '@/shared/utils/taskItems'
@@ -23,6 +24,8 @@ export function useBookWorkspace(opts: { bookId: Ref<string>; view: Ref<Workspac
   const editorContent = ref('')
   const saving = ref(false)
   const busy = ref(false)
+  /** 全书导出 Word 进行中；导出的是服务端生成的 .docx，不阻塞写作动作。 */
+  const exporting = ref(false)
   const modelId = ref('')
   const runDrawer = ref(false)
   /**
@@ -562,6 +565,84 @@ export function useBookWorkspace(opts: { bookId: Ref<string>; view: Ref<Workspac
     } catch (e) { store.fail(e) }
   }
 
+  /** 书名 → 安全的 .docx 文件名；与后端 Content-Disposition 的规则保持同源。 */
+  function exportFileName(title: string): string {
+    const cleaned = (title || '')
+      .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/[. ]+$/g, '')
+    return `${cleaned || 'book'}.docx`
+  }
+
+  /**
+   * 服务端定的导出文件名：单册是 .docx，超过默认册数（200 章）时是 .zip。
+   * 前端不再自己拼名字，否则压缩包会被当成 .docx 落盘。
+   */
+  function exportFilenameFrom(header: string | null): string | null {
+    if (!header) return null
+    const utf8 = /filename\*=UTF-8''([^;]+)/i.exec(header)
+    if (utf8) {
+      try { return decodeURIComponent(utf8[1].trim()) } catch { return null }
+    }
+    const plain = /filename="([^"]+)"/i.exec(header)
+    return plain ? plain[1] : null
+  }
+
+  /**
+   * 全书导出 Word：服务端只装订已落盘正文，每章一个一级标题，不插卷名。
+   *
+   * 默认每 200 章一册；超过一册时服务端回一个 zip，里面是若干 .docx。桌面壳里
+   * 浏览器不一定会处理 blob 下载，所以走宿主命令落到「下载」目录；普通浏览器里
+   * 仍是标准的 Blob + <a download>。
+   */
+  async function exportDocx() {
+    const book = store.currentBook
+    if (!book || exporting.value) return
+    exporting.value = true
+    try {
+      const url = `${apiBaseUrl()}/api/books/${encodeURIComponent(book.summary.id)}/export/docx`
+      const res = await fetch(url)
+      if (!res.ok) {
+        let message = `导出失败（HTTP ${res.status}）`
+        try {
+          const data = await res.json()
+          if (data?.error) message = String(data.error)
+        } catch { /* 非 JSON 错误体 */ }
+        throw new Error(message)
+      }
+      const blob = await res.blob()
+      const filename = exportFilenameFrom(res.headers.get('Content-Disposition'))
+        ?? exportFileName(book.summary.title)
+
+      if (isTauriRuntime()) {
+        const bytes = new Uint8Array(await blob.arrayBuffer())
+        let binary = ''
+        const chunk = 0x8000
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
+        }
+        const { invoke } = await import('@tauri-apps/api/core')
+        const saved = await invoke<string>('save_export', { filename, dataBase64: btoa(binary) })
+        store.note(`已导出到 ${saved}`)
+      } else {
+        const objectUrl = URL.createObjectURL(blob)
+        const link = document.createElement('a')
+        link.href = objectUrl
+        link.download = filename
+        document.body.appendChild(link)
+        link.click()
+        link.remove()
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+        store.note(filename.endsWith('.zip') ? '已导出 Word 分册压缩包' : '已导出 Word 文档')
+      }
+    } catch (e) {
+      store.fail(e)
+    } finally {
+      exporting.value = false
+    }
+  }
+
   async function enableWrite() {
     try {
       await api.post(`/api/books/${bookId.value}/enable-write`)
@@ -578,7 +659,7 @@ export function useBookWorkspace(opts: { bookId: Ref<string>; view: Ref<Workspac
     // 只暴露壳层真正用到的成员。内部状态（pollTimer、proseBeforeEdit、collapsedVolumes
     // 等）留在闭包里：它们由这里的方法维护，壳层读了也没有能做的事。
     store, bookId, view,
-    selectedUnit, editorPath, editorContent, saving, busy, modelId, runDrawer,
+    selectedUnit, editorPath, editorContent, saving, busy, exporting, modelId, runDrawer,
     editingProse, editingOutline, confirmSpec, confirmTitle,
     taskItems, pendingTaskCount, pendingTasksOf,
     isProseUnit, hasBookOutline, showSetupTab, volumeGroups, primaryInfo,
@@ -587,6 +668,6 @@ export function useBookWorkspace(opts: { bookId: Ref<string>; view: Ref<Workspac
     saveFile, beginChapterEdit, cancelChapterEdit, saveChapterEdit, saveOutlineField,
     reviewStructure, repairStructure, start, startIdea, startRewrite, startPlan,
     confirmRun, primaryAction, runUnitAction, accept, reviseFindings,
-    focusUnit, rejectUnitFindings, retrySplitReview, reject, enableWrite,
+    focusUnit, rejectUnitFindings, retrySplitReview, reject, enableWrite, exportDocx,
   }
 }

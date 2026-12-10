@@ -524,6 +524,64 @@ fn open_sync_folder(path: String) -> Result<(), String> {
     open::that(&path).map_err(|e| format!("failed to open: {e}"))
 }
 
+/// Save an exported document (Word .docx, or a .zip of per-200-chapter volumes)
+/// to the user's Downloads folder.
+///
+/// The webview cannot be relied on for `blob:` downloads on every platform, so
+/// the frontend hands the bytes to this command instead. The name is sanitized
+/// and an existing file is never overwritten: exporting the same book twice
+/// produces `书名 (1).docx` rather than silently replacing the first copy.
+#[tauri::command]
+fn save_export(filename: String, data_base64: String) -> Result<String, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.as_bytes())
+        .map_err(|e| format!("导出文件解码失败: {e}"))?;
+    let dir = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+        .ok_or_else(|| "找不到下载目录".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败: {e}"))?;
+
+    let name = sanitize_export_name(&filename);
+    let (stem, ext) = split_export_name(&name);
+    let mut target = dir.join(&name);
+    let mut suffix = 1;
+    while target.exists() {
+        target = dir.join(format!("{stem} ({suffix}).{ext}"));
+        suffix += 1;
+    }
+    std::fs::write(&target, bytes).map_err(|e| format!("写入导出文件失败: {e}"))?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+/// Splits `书名.zip` into stem and extension; the export command keeps whatever
+/// extension the backend chose so a zip is never renamed to `.docx`.
+fn split_export_name(name: &str) -> (String, String) {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem.to_string(), ext.to_string()),
+        _ => (name.to_string(), "docx".to_string()),
+    }
+}
+
+fn sanitize_export_name(filename: &str) -> String {
+    let cleaned: String = filename
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    if trimmed.is_empty() {
+        "book.docx".to_string()
+    } else if trimmed.to_lowercase().ends_with(".docx") || trimmed.to_lowercase().ends_with(".zip") {
+        trimmed
+    } else {
+        format!("{trimmed}.docx")
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
@@ -532,7 +590,11 @@ pub fn run() {
                 let _ = window.window().show();
             }
         })
-        .invoke_handler(tauri::generate_handler![open_external, open_sync_folder])
+        .invoke_handler(tauri::generate_handler![
+            open_external,
+            open_sync_folder,
+            save_export
+        ])
         .setup(|app| {
             handle_first_launch(&app.handle());
             if let Err(e) = spawn_backend(&app.handle()) {
